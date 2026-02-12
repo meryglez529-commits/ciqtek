@@ -19,6 +19,7 @@ import prompts
 import product_catalog
 import lead_strategy
 import question_analytics
+import dialog_planner
 from session_manager import session_mgr
 
 app = FastAPI(title="CIQTEK Smart Customer Service", version="1.0")
@@ -102,6 +103,9 @@ async def _handle_intent(session, message, route_result):
     # 先发送路由元数据
     yield _sse_event("meta", {
         "intent": intent,
+        "secondary_intents": route_result.secondary_intents,
+        "tone": route_result.tone,
+        "reason": route_result.reason,
         "product_line": route_result.product_line,
         "models": route_result.models,
         "confidence": route_result.confidence,
@@ -140,12 +144,8 @@ async def _handle_intent(session, message, route_result):
 
     # ---------- 商务询价 → 转人工 ----------
     if intent == router.INTENT_BUSINESS_INQUIRY:
-        text = prompts.BUSINESS_RESPONSE
-        guidance = _check_lead_guidance(session, intent)
-        full_text = text + guidance
-        yield _sse_event("text", full_text)
-        session.add_assistant_message(full_text)
-        yield _sse_event("done", {})
+        async for event in _handle_business_inquiry(session, message, route_result):
+            yield event
         return
 
     # ---------- 竞品相关 ----------
@@ -403,6 +403,59 @@ async def _handle_competitor(session, message, route_result):
         full_response += guidance
 
     session.add_assistant_message(full_response)
+    yield _sse_event("done", {})
+
+
+async def _handle_business_inquiry(session, message, route_result):
+    """
+    处理商务询价（单次 LLM 调用，Memory Map 注入版）。
+    LLM 本身带有产品地图和沟通准则，一次调用即可生成顾问式回复。
+    留资强度仍由 dialog_planner 的 lead_signal_score 动态决定。
+    """
+    text = prompts.BUSINESS_RESPONSE
+    plan = None
+
+    # 1) 单次 LLM 调用生成顾问式回复（Memory Map 已在 system prompt 内）
+    try:
+        llm_text = await llm_client.chat_completion(
+            [
+                {"role": "system", "content": prompts.BUSINESS_CONSULTANT_SYSTEM},
+                *session.get_recent_history(max_turns=3),
+                {"role": "user", "content": prompts.BUSINESS_CONSULTANT_USER.format(
+                    question=message,
+                )},
+            ],
+            temperature=0.25,
+            max_tokens=360,
+            stream=False,
+        )
+        if isinstance(llm_text, str) and llm_text.strip():
+            text = llm_text.strip()
+    except Exception as exc:  # pragma: no cover
+        logging.warning("business consultant generation failed: %s", exc)
+
+    # 2) 后台异步规划（仅取 lead_signal_score，不生成回复内容）
+    try:
+        plan = await dialog_planner.plan_dialogue_turn(
+            message=message,
+            history=session.get_recent_history(max_turns=4),
+            primary_intent=route_result.intent,
+            secondary_intents=route_result.secondary_intents,
+            tone_hint=route_result.tone,
+        )
+    except Exception:  # pragma: no cover
+        pass
+
+    # 3) 动态留资强度
+    score = plan.lead_signal_score if plan else None
+    strategy = lead_strategy.decide_lead_strategy_with_signal(session, route_result.intent, score)
+    guidance = lead_strategy.get_lead_guidance_text(strategy, route_result.intent)
+    if guidance:
+        session.lead_prompted = True
+
+    full_text = text + guidance
+    yield _sse_event("text", full_text)
+    session.add_assistant_message(full_text)
     yield _sse_event("done", {})
 
 

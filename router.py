@@ -2,6 +2,7 @@
 意图路由分类器
 优先用关键词规则（快），兜底用 LLM（准）
 """
+import json
 import re
 from pathlib import Path
 import logging
@@ -113,14 +114,22 @@ logger = logging.getLogger(__name__)
 class RouteResult:
     """路由结果"""
     def __init__(self, intent: str, product_line: str = PRODUCT_LINE_UNKNOWN,
-                 models: list[str] = None, confidence: str = "rule"):
+                 models: list[str] = None, confidence: str = "rule",
+                 secondary_intents: list[str] = None, tone: str | None = None,
+                 reason: str | None = None):
         self.intent = intent
         self.product_line = product_line
         self.models = models or []
         self.confidence = confidence  # "rule" | "embedding" | "llm"
+        self.secondary_intents = secondary_intents or []
+        self.tone = tone
+        self.reason = reason
 
     def __repr__(self):
-        return f"RouteResult(intent={self.intent}, line={self.product_line}, models={self.models})"
+        return (
+            f"RouteResult(intent={self.intent}, line={self.product_line}, models={self.models}, "
+            f"secondary={self.secondary_intents}, tone={self.tone})"
+        )
 
 
 def _match_keywords(text: str, keywords: list[str]) -> bool:
@@ -158,10 +167,6 @@ def route_by_hard_rules(message: str) -> RouteResult | None:
     # 竞品品牌命中属于高确定性信号，直接拦截。
     if _match_keywords(message, COMPETITOR_KEYWORDS):
         return RouteResult(INTENT_COMPETITOR, product_line, models)
-
-    # 购买/报价/交付等商务诉求优先级高，避免被语义匹配误判成型号问题。
-    if _match_keywords(message, BUSINESS_KEYWORDS):
-        return RouteResult(INTENT_BUSINESS_INQUIRY, product_line, models)
 
     # 故障报修同样需要优先拦截，后续会触发转人工引导。
     if _match_keywords(message, FAULT_KEYWORDS):
@@ -322,6 +327,106 @@ def route_by_rules(message: str) -> RouteResult | None:
     return None
 
 
+def _extract_json_payload(text: str) -> dict | None:
+    """尽量从 LLM 文本中提取 JSON 对象。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+
+    # 兼容 ```json ... ``` 代码块
+    block_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if block_match:
+        text = block_match.group(1)
+
+    # 截取首个 JSON 对象
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+
+    try:
+        return json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return None
+
+
+async def route_by_llm_structured(message: str, history: list[dict] = None) -> RouteResult | None:
+    """
+    LLM 主路由：输出结构化 JSON（主意图 + 次意图 + 语气）。
+    """
+    categories = [
+        INTENT_PRODUCT_PARAM, INTENT_MODEL_COMPARE, INTENT_SCENE_RECOMMEND,
+        INTENT_FAULT_REPAIR, INTENT_BUSINESS_INQUIRY, INTENT_COMPETITOR,
+        INTENT_GENERAL_ADMIN, INTENT_GREETING,
+    ]
+    history_text = ""
+    if history:
+        recent = history[-4:]
+        history_text = "\n".join(f"- {x.get('role')}: {x.get('content')}" for x in recent)
+
+    prompt = f"""你是客服意图规划器。请输出严格 JSON，不要输出其他内容。
+
+用户消息："{message}"
+最近对话（可能为空）：
+{history_text or "- 无"}
+
+可选 primary_intent（八选一）：
+{", ".join(categories)}
+
+要求：
+1) 必须给出 primary_intent。
+2) secondary_intents 可选，最多2个，且不能重复 primary_intent。
+3) 如果是复合意图（例如“想买 + 生命科学场景”），primary_intent 应为 business_inquiry，secondary_intents 可包含 scene_recommend 或 product_param。
+4) tone 只能是：consultative / concise / supportive。
+5) 仅输出如下 JSON 结构：
+{{
+  "primary_intent": "business_inquiry",
+  "secondary_intents": ["scene_recommend"],
+  "tone": "consultative",
+  "reason": "一句话解释"
+}}"""
+
+    raw = await llm_client.chat_completion(
+        messages=[
+            {"role": "system", "content": "你是严谨的 JSON 输出器。"},
+            {"role": "user", "content": prompt},
+        ],
+        model=None,
+        temperature=0.1,
+        max_tokens=220,
+        stream=False,
+    )
+    payload = _extract_json_payload(raw if isinstance(raw, str) else "")
+    if not payload:
+        return None
+
+    primary = payload.get("primary_intent")
+    if primary not in categories:
+        return None
+
+    secondary = payload.get("secondary_intents") or []
+    if not isinstance(secondary, list):
+        secondary = []
+    secondary = [x for x in secondary if x in categories and x != primary]
+    secondary = secondary[:2]
+
+    tone = payload.get("tone")
+    if tone not in {"consultative", "concise", "supportive"}:
+        tone = "consultative"
+
+    models = _extract_models(message)
+    product_line = _detect_product_line(message, models)
+    return RouteResult(
+        intent=primary,
+        product_line=product_line,
+        models=models,
+        confidence="llm",
+        secondary_intents=secondary,
+        tone=tone,
+        reason=str(payload.get("reason", ""))[:120] or None,
+    )
+
+
 async def route_by_llm(message: str, history: list[dict] = None) -> RouteResult:
     """
     基于 LLM 的路由（兜底，~1s）
@@ -419,7 +524,7 @@ def check_contact_response(message: str, session) -> RouteResult | None:
 
 async def route(message: str, history: list[dict] = None, session=None) -> RouteResult:
     """
-    主路由函数：上下文感知 → 硬规则 → 规则路由 → embedding 匹配 → LLM 兜底
+    主路由函数：上下文感知 → 硬规则护栏 → LLM 主路由 → 本地兜底
     """
     # 最高优先级：检查是否是留资回复
     contact_result = check_contact_response(message, session)
@@ -431,17 +536,21 @@ async def route(message: str, history: list[dict] = None, session=None) -> Route
     if hard_result:
         return hard_result
 
-    # 完整规则路由（覆盖商务/行政/型号/参数/场景等高频问法）
+    # LLM 主路由（支持复合意图与回复语气）
+    llm_result = await route_by_llm_structured(message, history)
+    if llm_result:
+        return llm_result
+
+    # 本地规则与语义匹配作为兜底
     rule_result = route_by_rules(message)
     if rule_result:
         return rule_result
 
-    # 语义匹配主分类（本地）
     embed_result = route_by_embedding(message)
     if embed_result:
         if not _allow_embedding_intent(message, embed_result.intent):
             return await route_by_llm(message, history)
         return embed_result
 
-    # 语义匹配置信度不足，走 LLM 兜底
+    # 最终兜底
     return await route_by_llm(message, history)

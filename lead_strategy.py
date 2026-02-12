@@ -47,6 +47,39 @@ def decide_lead_strategy(session: SessionState, intent: str) -> str | None:
     return LEAD_NONE
 
 
+def decide_lead_strategy_with_signal(
+    session: SessionState,
+    intent: str,
+    lead_signal_score: float | None,
+) -> str | None:
+    """
+    基于线索信号分数的动态留资策略（不做首轮保护）。
+    用于 L3 planner 场景，特别是商务咨询意图。
+    """
+    if session.has_left_contact:
+        return LEAD_NONE
+
+    # 故障场景依然保持人工优先，不受分数影响。
+    if intent == INTENT_FAULT_REPAIR:
+        return LEAD_HUMAN
+
+    # 商务场景根据信号分数动态控制留资强度。
+    if intent == INTENT_BUSINESS_INQUIRY:
+        score = 0.55 if lead_signal_score is None else max(0.0, min(1.0, lead_signal_score))
+        if score < 0.45:
+            return LEAD_NONE
+        if score < 0.70:
+            return LEAD_SOFT
+        return LEAD_STRONG
+
+    # 竞品场景维持高优先强引导。
+    if intent == INTENT_COMPETITOR:
+        return LEAD_STRONG
+
+    # 其他意图沿用既有策略。
+    return decide_lead_strategy(session, intent)
+
+
 def get_lead_guidance_text(strategy: str, intent: str) -> str:
     """根据策略生成留资引导话术"""
     if strategy == LEAD_STRONG and intent == INTENT_COMPETITOR:
