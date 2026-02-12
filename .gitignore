@@ -1,0 +1,23 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+
+# IDE/editor
+.idea/
+.vscode/
+.cursor/
+
+# Local runtime outputs
+logs/
+reports/
+
+# Environment and secrets
+.env
+.env.*
+config.py
+
+# OS files
+.DS_Store
