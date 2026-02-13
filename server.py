@@ -6,6 +6,7 @@ import json
 import uuid
 import asyncio
 import logging
+import time
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, FileResponse
@@ -20,7 +21,18 @@ import product_catalog
 import lead_strategy
 import question_analytics
 import dialog_planner
+from company_memory import render_full_memory_map
 from session_manager import session_mgr
+
+# 认知图缓存（避免每请求重复渲染）
+_cognitive_map_cache: str | None = None
+
+
+def _get_cognitive_map() -> str:
+    global _cognitive_map_cache
+    if _cognitive_map_cache is None:
+        _cognitive_map_cache = render_full_memory_map()
+    return _cognitive_map_cache
 
 app = FastAPI(title="CIQTEK Smart Customer Service", version="1.0")
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -29,6 +41,7 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 class ChatRequest(BaseModel):
     message: str
     session_id: str | None = None
+    debug: bool = False  # 为 true 时 SSE 会下发各节点输出与耗时，便于核对标签数据源与后端返回
 
 
 @app.get("/")
@@ -55,7 +68,9 @@ async def chat(req: ChatRequest):
         session.set_contact(contact)
 
     # 路由分类（传入 session 做上下文感知，lead_prompted 来自上一轮）
+    t_route_start = time.perf_counter()
     route_result = await router.route(message, session.get_recent_history(), session=session)
+    route_elapsed_ms = (time.perf_counter() - t_route_start) * 1000
 
     # 记录线上问题，用于后续高频分析和意图样本集迭代。
     try:
@@ -77,12 +92,14 @@ async def chat(req: ChatRequest):
         session.current_product_line = route_result.product_line
     session.update_models(route_result.models)
 
-    # 根据意图分发处理
+    # 根据意图分发处理（禁用缓冲以便流式输出及时到达前端）
     return StreamingResponse(
-        _handle_intent(session, message, route_result),
+        _handle_intent(session, message, route_result, debug=req.debug, route_elapsed_ms=route_elapsed_ms),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
         },
     )
 
@@ -96,89 +113,64 @@ def _check_lead_guidance(session, intent) -> str:
     return guidance
 
 
-async def _handle_intent(session, message, route_result):
-    """根据意图类型分发到不同的处理逻辑"""
+async def _handle_intent(session, message, route_result, debug: bool = False, route_elapsed_ms: float = 0):
+    """根据意图类型分发：留资回复 / 竞品 / 故障 → 专用逻辑；其余 → 统一主流程"""
     intent = route_result.intent
 
-    # 先发送路由元数据
+    # 先发送路由元数据（前端用 meta.intent 经 INTENT_LABELS 映射后显示为气泡左上角标签）
     yield _sse_event("meta", {
         "intent": intent,
-        "secondary_intents": route_result.secondary_intents,
-        "tone": route_result.tone,
-        "reason": route_result.reason,
+        "secondary_intents": getattr(route_result, "secondary_intents", []) or [],
+        "tone": getattr(route_result, "tone", None),
+        "reason": getattr(route_result, "reason", None),
         "product_line": route_result.product_line,
         "models": route_result.models,
         "confidence": route_result.confidence,
         "session_id": session.session_id,
     })
 
+    if debug:
+        yield _sse_event("debug", {
+            "node": "route",
+            "output": {
+                "intent": intent,
+                "confidence": route_result.confidence,
+                "product_line": route_result.product_line,
+                "models": route_result.models,
+            },
+            "elapsed_ms": round(route_elapsed_ms, 2),
+        })
+
     # ---------- 留资回复（最高优先级）----------
     if intent == router.INTENT_PROVIDE_CONTACT:
-        async for event in _handle_contact_response(session, message):
+        async for event in _handle_contact_response(session, message, debug=debug):
             yield event
         return
 
-    # ---------- 寒暄/模糊 ----------
-    if intent == router.INTENT_GREETING:
-        yield _sse_event("text", prompts.GREETING_RESPONSE)
-        session.add_assistant_message(prompts.GREETING_RESPONSE)
-        yield _sse_event("done", {})
-        return
-
-    # ---------- 通用行政 ----------
-    if intent == router.INTENT_GENERAL_ADMIN:
-        yield _sse_event("text", prompts.GENERAL_ADMIN_RESPONSE)
-        session.add_assistant_message(prompts.GENERAL_ADMIN_RESPONSE)
-        yield _sse_event("done", {})
-        return
-
-    # ---------- 故障维修 → 转人工 ----------
-    if intent == router.INTENT_FAULT_REPAIR:
-        text = prompts.FAULT_RESPONSE
-        guidance = _check_lead_guidance(session, intent)
-        full_text = text + guidance
-        yield _sse_event("text", full_text)
-        session.add_assistant_message(full_text)
-        yield _sse_event("done", {})
-        return
-
-    # ---------- 商务询价 → 转人工 ----------
-    if intent == router.INTENT_BUSINESS_INQUIRY:
-        async for event in _handle_business_inquiry(session, message, route_result):
-            yield event
-        return
-
-    # ---------- 竞品相关 ----------
+    # ---------- 竞品：带情绪价值的 LLM 回复 ----------
     if intent == router.INTENT_COMPETITOR:
-        async for event in _handle_competitor(session, message, route_result):
+        async for event in _handle_competitor_warm(session, message, route_result, debug=debug):
             yield event
         return
 
-    # ---------- 产品参数查询 ----------
-    if intent == router.INTENT_PRODUCT_PARAM:
-        async for event in _handle_product_param(session, message, route_result):
+    # ---------- 故障：关心 + 转人工 ----------
+    if intent == router.INTENT_FAULT_REPAIR:
+        async for event in _handle_fault_warm(session, message, debug=debug):
             yield event
         return
 
-    # ---------- 型号对比 ----------
-    if intent == router.INTENT_MODEL_COMPARE:
-        async for event in _handle_model_compare(session, message, route_result):
+    # ---------- 统一主流程（认知图 + 单 LLM + 按需知识库）----------
+    if intent == router.INTENT_UNIFIED:
+        async for event in _handle_unified_flow(session, message, debug=debug):
             yield event
         return
 
-    # ---------- 场景推荐 ----------
-    if intent == router.INTENT_SCENE_RECOMMEND:
-        async for event in _handle_scene_recommend(session, message, route_result):
-            yield event
-        return
-
-    # ---------- 兜底 ----------
-    yield _sse_event("text", prompts.GREETING_RESPONSE)
-    session.add_assistant_message(prompts.GREETING_RESPONSE)
-    yield _sse_event("done", {})
+    # 兜底（不应到达，若路由返回其他 intent 则走统一流程风格回复）
+    async for event in _handle_unified_flow(session, message, debug=debug):
+        yield event
 
 
-async def _handle_contact_response(session, message):
+async def _handle_contact_response(session, message, debug: bool = False):
     """处理用户提供的联系信息"""
     # 提取联系信息并合并到 session
     contact = lead_strategy.extract_contact_info(message)
@@ -236,6 +228,228 @@ async def _handle_contact_response(session, message):
         yield _sse_event("text", text)
         session.add_assistant_message(text)
         yield _sse_event("done", {})
+
+
+def _parse_unified_decision(raw: str) -> dict:
+    """解析决策轮 LLM 输出的 JSON，带默认值兜底"""
+    defaults = {
+        "need_kb": False,
+        "product_line": None,
+        "query": None,
+        "lead_strength": "soft",
+        "escalate_to_human": False,
+    }
+    if not raw or not raw.strip():
+        return defaults
+    raw = raw.strip()
+    # 尝试提取 JSON 对象
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return defaults
+    try:
+        data = json.loads(raw[start : end + 1])
+        return {
+            "need_kb": bool(data.get("need_kb", False)),
+            "product_line": data.get("product_line") or None,
+            "query": data.get("query") or None,
+            "lead_strength": data.get("lead_strength") if data.get("lead_strength") in ("none", "soft", "strong") else "soft",
+            "escalate_to_human": bool(data.get("escalate_to_human", False)),
+        }
+    except (json.JSONDecodeError, TypeError):
+        return defaults
+
+
+async def _handle_competitor_warm(session, message, route_result, debug: bool = False):
+    """竞品：感谢 + 介绍自家 + 合规回绝 + 引导人工（LLM 生成）"""
+    t0 = time.perf_counter()
+    memory_map = _get_cognitive_map()
+    system = prompts.COMPETITOR_WARM_SYSTEM.format(memory_map=memory_map)
+    user = prompts.COMPETITOR_WARM_USER.format(message=message)
+    try:
+        text = await llm_client.chat_completion(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0.25,
+            max_tokens=360,
+            stream=False,
+        )
+        if isinstance(text, str) and text.strip():
+            reply = text.strip()
+        else:
+            reply = "感谢您的关注。根据公司规定，我们不对其他品牌产品进行评价。如需具体对比，欢迎联系我们的销售工程师。"
+    except Exception as exc:  # pragma: no cover
+        logging.warning("competitor warm LLM failed: %s", exc)
+        reply = "感谢您的关注。根据公司规定，我们不对其他品牌产品进行评价。如需具体对比，欢迎联系我们的销售工程师。"
+    guidance = lead_strategy.get_lead_guidance_text(lead_strategy.LEAD_STRONG, router.INTENT_COMPETITOR)
+    if guidance:
+        session.lead_prompted = True
+    full_text = reply + guidance
+    if debug:
+        yield _sse_event("debug", {
+            "node": "competitor_warm",
+            "output": {"intent": "competitor", "reply_length": len(reply)},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+        })
+    yield _sse_event("text", full_text)
+    session.add_assistant_message(full_text)
+    yield _sse_event("done", {})
+
+
+async def _handle_fault_warm(session, message, debug: bool = False):
+    """故障：关心 + 转人工（LLM 生成）"""
+    t0 = time.perf_counter()
+    user = prompts.FAULT_WARM_USER.format(message=message)
+    try:
+        text = await llm_client.chat_completion(
+            [{"role": "system", "content": prompts.FAULT_WARM_SYSTEM}, {"role": "user", "content": user}],
+            temperature=0.2,
+            max_tokens=280,
+            stream=False,
+        )
+        if isinstance(text, str) and text.strip():
+            reply = text.strip()
+        else:
+            reply = (
+                "理解您遇到的问题。设备故障排查需要了解具体使用环境和现象，"
+                f"建议您拨打售后热线 **{config.SALES_PHONE}** 或留下联系方式，我们会安排工程师联系您。"
+            )
+    except Exception as exc:  # pragma: no cover
+        logging.warning("fault warm LLM failed: %s", exc)
+        reply = (
+            "理解您遇到的问题。设备故障排查需要了解具体使用环境和现象，"
+            f"建议您拨打售后热线 **{config.SALES_PHONE}** 或留下联系方式，我们会安排工程师联系您。"
+        )
+    guidance = lead_strategy.get_lead_guidance_text(lead_strategy.LEAD_HUMAN, router.INTENT_FAULT_REPAIR)
+    if guidance:
+        session.lead_prompted = True
+    full_text = reply + guidance
+    if debug:
+        yield _sse_event("debug", {
+            "node": "fault_warm",
+            "output": {"intent": "fault_repair", "reply_length": len(reply)},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+        })
+    yield _sse_event("text", full_text)
+    session.add_assistant_message(full_text)
+    yield _sse_event("done", {})
+
+
+async def _handle_unified_flow(session, message, debug: bool = False):
+    """
+    统一主流程：认知图 + 步骤 4∥5 并行 → 5' 合并 → 步骤 6 生成回复 → 步骤 7 留资。
+    """
+    # 先发一条状态，避免决策轮+KB 期间前端长时间无任何输出（表现为省略号后空白再一次性全出）
+    yield _sse_event("status", {"message": "正在准备回复..."})
+
+    t_decision_start = time.perf_counter() if debug else 0
+    memory_map = _get_cognitive_map()
+    history = session.get_recent_history(max_turns=4)
+    history_text = "\n".join(f"- {m.get('role', '')}: {m.get('content', '')[:200]}" for m in history)
+
+    async def _decision_call():
+        sys_content = prompts.UNIFIED_DECISION_SYSTEM.format(memory_map=memory_map)
+        user_content = prompts.UNIFIED_DECISION_USER.format(history=history_text or "- 无", message=message)
+        raw = await llm_client.chat_completion(
+            [{"role": "system", "content": sys_content}, {"role": "user", "content": user_content}],
+            temperature=0.1,
+            max_tokens=320,
+            stream=False,
+        )
+        return _parse_unified_decision(raw if isinstance(raw, str) else "")
+
+    async def _speculative_kb():
+        product_line = router.get_product_line_for_speculative(message)
+        if product_line == router.PRODUCT_LINE_UNKNOWN:
+            product_line = "电镜"
+        if not product_line:
+            return []
+        try:
+            return await knowledge.search_product_params(product_line, message)
+        except Exception as exc:  # pragma: no cover
+            logging.warning("speculative KB fetch failed: %s", exc)
+            return []
+
+    decision, speculative_results = await asyncio.gather(_decision_call(), _speculative_kb())
+
+    if debug:
+        yield _sse_event("debug", {
+            "node": "decision_speculative_kb",
+            "output": {
+                "need_kb": decision.get("need_kb"),
+                "product_line": decision.get("product_line"),
+                "query": (decision.get("query") or "")[:80],
+                "lead_strength": decision.get("lead_strength"),
+                "speculative_count": len(speculative_results),
+            },
+            "elapsed_ms": round((time.perf_counter() - t_decision_start) * 1000, 2),
+        })
+
+    t_merge_start = time.perf_counter() if debug else 0
+    need_kb = decision.get("need_kb", False)
+    pl_decision = decision.get("product_line")
+    query_decision = decision.get("query")
+
+    if need_kb and pl_decision and query_decision:
+        try:
+            kb_results = await knowledge.search_product_params(pl_decision, query_decision)
+        except Exception:  # pragma: no cover
+            kb_results = speculative_results if speculative_results else []
+        if not kb_results and speculative_results:
+            kb_results = speculative_results
+    elif need_kb and speculative_results:
+        kb_results = speculative_results
+    else:
+        kb_results = []
+
+    kb_block = ""
+    if kb_results:
+        kb_block = "\n\n以下为知识库检索结果（仅供参考）：\n" + _format_kb_results(kb_results)
+
+    if debug:
+        yield _sse_event("debug", {
+            "node": "merge",
+            "output": {"need_kb": need_kb, "kb_results_count": len(kb_results), "product_line": pl_decision},
+            "elapsed_ms": round((time.perf_counter() - t_merge_start) * 1000, 2),
+        })
+
+    reply_user = prompts.UNIFIED_REPLY_USER.format(
+        history=history_text or "- 无",
+        message=message,
+        kb_block=kb_block,
+    )
+    reply_system = prompts.UNIFIED_REPLY_SYSTEM.format(memory_map=memory_map)
+    messages = [
+        {"role": "system", "content": reply_system},
+        *[{"role": m.get("role", "user"), "content": m.get("content", "")[:1500]} for m in history],
+        {"role": "user", "content": reply_user},
+    ]
+
+    lead_strength = decision.get("lead_strength", "soft")
+    guidance = lead_strategy.get_lead_guidance_text_by_strength(lead_strength)
+    if guidance:
+        session.lead_prompted = True
+
+    t_reply_start = time.perf_counter() if debug else 0
+    full_response = ""
+    stream = await llm_client.chat_completion(messages, stream=True)
+    async for chunk in stream:
+        full_response += chunk
+        yield _sse_event("text_chunk", chunk)
+    if guidance:
+        yield _sse_event("text_chunk", guidance)
+        full_response += guidance
+    session.add_assistant_message(full_response)
+    if debug:
+        yield _sse_event("debug", {
+            "node": "reply",
+            "output": {"reply_length": len(full_response), "lead_strength": lead_strength},
+            "elapsed_ms": round((time.perf_counter() - t_reply_start) * 1000, 2),
+        })
+    yield _sse_event("done", {
+        "need_kb": need_kb,
+        "product_line": pl_decision,
+        "lead_strength": lead_strength,
+    })
 
 
 async def _handle_product_param(session, message, route_result):

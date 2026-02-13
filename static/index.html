@@ -163,6 +163,15 @@
   }
   .input-area button:hover { background: #1d4ed8; }
   .input-area button:disabled { background: #94a3b8; cursor: not-allowed; }
+
+  .debug-toggle { font-size: 12px; color: #64748b; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .debug-toggle input { cursor: pointer; }
+  .debug-panel { margin-top: 10px; padding: 10px; background: #f8fafc; border-radius: 8px; font-size: 12px; color: #475569; border: 1px solid #e2e8f0; }
+  .debug-panel summary { cursor: pointer; font-weight: 600; }
+  .debug-panel table { width: 100%; margin-top: 6px; border-collapse: collapse; }
+  .debug-panel th, .debug-panel td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #e2e8f0; }
+  .debug-panel th { width: 140px; }
+  .debug-panel pre { margin: 4px 0; white-space: pre-wrap; word-break: break-all; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -185,6 +194,10 @@
 </div>
 
 <div class="input-area">
+  <label class="debug-toggle">
+    <input type="checkbox" id="debugMode" title="开启后可在每条回复下看到各节点输出与耗时，用于核对标签数据源与后端返回">
+    Debug 模式
+  </label>
   <input type="text" id="msgInput" placeholder="请输入您的问题..." autocomplete="off">
   <button id="sendBtn" onclick="sendMessage()">➤</button>
 </div>
@@ -288,6 +301,7 @@ const INTENT_LABELS = {
   'competitor': '竞品咨询',
   'general_admin': '行政服务',
   'greeting': '欢迎',
+  'unified': '智能回复',
 };
 
 async function sendMessage() {
@@ -305,18 +319,18 @@ async function sendMessage() {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, session_id: sessionId }),
+      body: JSON.stringify({ message, session_id: sessionId, debug: document.getElementById('debugMode').checked }),
     });
 
     if (!response.ok) throw new Error('请求失败');
-
-    removeTypingIndicator();
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let contentDiv = null;
     let fullText = '';
     let metaLabel = null;
+    let typingRemoved = false;
+    let debugEntries = [];
 
     while (true) {
       const { done, value } = await reader.read();
@@ -333,23 +347,49 @@ async function sendMessage() {
           if (data.type === 'meta') {
             sessionId = data.session_id || sessionId;
             metaLabel = INTENT_LABELS[data.intent] || data.intent;
+          } else if (data.type === 'debug') {
+            debugEntries.push({ node: data.node, output: data.output, elapsed_ms: data.elapsed_ms });
+          } else if (data.type === 'status') {
+            // 统一流程「正在准备回复」：省略号改为状态文案
+            const el = document.getElementById('typingIndicator');
+            if (el && !typingRemoved) {
+              const bubble = el.querySelector('.bubble');
+              if (bubble) bubble.innerHTML = '<span style="color:#64748b;font-size:13px">' + (data.message || '正在准备回复...') + '</span>';
+            }
           } else if (data.type === 'text') {
-            // 一次性文本
+            if (!typingRemoved) { removeTypingIndicator(); typingRemoved = true; }
             contentDiv = addMessage('assistant', data.content, metaLabel);
           } else if (data.type === 'text_chunk') {
-            // 流式文本
-            if (!contentDiv) {
-              contentDiv = addMessage('assistant', '', metaLabel);
-            }
+            if (!typingRemoved) { removeTypingIndicator(); typingRemoved = true; contentDiv = addMessage('assistant', '', metaLabel); }
             fullText += data.content;
             contentDiv.innerHTML = renderMarkdown(fullText);
             chatContainer.scrollTop = chatContainer.scrollHeight;
           } else if (data.type === 'done') {
-            // 完成
+            if (!typingRemoved) removeTypingIndicator();
+            typingRemoved = true;
+            if (debugEntries.length > 0 && contentDiv) {
+              const bubble = contentDiv.closest('.bubble');
+              if (bubble && !bubble.querySelector('.debug-panel')) {
+                const panel = document.createElement('details');
+                panel.className = 'debug-panel';
+                panel.innerHTML = '<summary>Debug：各节点输出与耗时（用于核对标签数据源与后端返回）</summary>';
+                const table = document.createElement('table');
+                table.innerHTML = '<tr><th>节点</th><th>输出</th><th>耗时(ms)</th></tr>';
+                debugEntries.forEach(function(e) {
+                  const tr = document.createElement('tr');
+                  const outStr = typeof e.output === 'object' ? JSON.stringify(e.output, null, 2) : String(e.output);
+                  tr.innerHTML = '<td>' + e.node + '</td><td><pre>' + outStr.replace(/</g, '&lt;') + '</pre></td><td>' + (e.elapsed_ms != null ? e.elapsed_ms : '-') + '</td>';
+                  table.appendChild(tr);
+                });
+                panel.appendChild(table);
+                bubble.appendChild(panel);
+              }
+            }
           }
         } catch (e) { /* skip parse errors */ }
       }
     }
+    if (!typingRemoved) removeTypingIndicator();
   } catch (err) {
     removeTypingIndicator();
     addMessage('assistant', '抱歉，系统暂时出了点问题，请稍后再试。');

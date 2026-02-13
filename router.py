@@ -23,10 +23,19 @@ INTENT_GENERAL_ADMIN = "general_admin"       # 通用行政
 INTENT_GREETING = "greeting"                 # 寒暄/模糊
 
 # ============================================================
-# 产品线定义
+# 产品线定义（与 config.KNOWLEDGE_BASES 的 key 一致）
 # ============================================================
 PRODUCT_LINE_SEM = "电镜"
 PRODUCT_LINE_UNKNOWN = "未知"
+
+# 非电镜产品线关键词（用于 _detect_product_line，按优先级顺序）
+PRODUCT_LINE_KEYWORDS = [
+    ("自旋共振", ["自旋共振", "epr", "esr", "顺磁共振", "电子顺磁"]),
+    ("气体吸附", ["气体吸附", "v-sorb", "比表面", "孔径", "吸附仪", "bet", "climber"]),
+    ("量子传感", ["量子传感", "qdm", "量子钻石", "单自旋", "nv色心", "磁力显微镜"]),
+    ("石油勘探", ["石油勘探", "测井", "随钻", "核磁测井"]),
+    ("微弱信号测量", ["微弱信号", "锁相", "微弱信号测量"]),
+]
 
 # ============================================================
 # 关键词规则（按优先级排列）
@@ -96,6 +105,9 @@ PARAM_KEYWORDS = [
 
 # 留资回复意图
 INTENT_PROVIDE_CONTACT = "provide_contact"
+
+# 统一主流程（认知图 + 单 LLM + 按需知识库）
+INTENT_UNIFIED = "unified"
 
 # 需要留资引导的意图集合
 LEAD_TRIGGERING_INTENTS = {
@@ -236,7 +248,7 @@ def _looks_like_admin_query(text: str) -> bool:
 def _allow_embedding_intent(message: str, intent: str) -> bool:
     """
     对 embedding 结果做护栏校验。
-    命中明显不一致时转给 LLM，降低误判扩散。
+    命中明显不一致时转给 LLM,降低误判扩散。
     """
     if intent == INTENT_SCENE_RECOMMEND:
         return _match_keywords(message, SCENE_KEYWORDS)
@@ -250,8 +262,8 @@ def _allow_embedding_intent(message: str, intent: str) -> bool:
 
 
 def _detect_product_line(text: str, models: list[str]) -> str:
-    """检测产品线"""
-    # 如果提取到了 SEM/DB/HEM/TH-F 型号，就是电镜
+    """检测产品线（与 config.KNOWLEDGE_BASES 的 key 一致）"""
+    # 如果提取到了电镜型号（SEM/DB/HEM/TH-F），判定为电镜
     if models:
         return PRODUCT_LINE_SEM
 
@@ -262,7 +274,33 @@ def _detect_product_line(text: str, models: list[str]) -> str:
     if _match_keywords(text, sem_keywords):
         return PRODUCT_LINE_SEM
 
+    # 气体吸附、量子传感、自旋共振、石油勘探、微弱信号测量（按顺序匹配）
+    for product_line, keywords in PRODUCT_LINE_KEYWORDS:
+        if _match_keywords(text, keywords):
+            return product_line
+
     return PRODUCT_LINE_UNKNOWN
+
+
+def get_product_line_for_speculative(message: str) -> str:
+    """供推测性知识库检索使用：仅根据消息推断产品线，不依赖型号。"""
+    return _detect_product_line(message, [])
+
+
+async def route(message: str, history: list[dict] = None, session=None) -> RouteResult:
+    """
+    主路由：仅做留资回复识别 + 竞品/故障硬规则，其余走统一主流程（unified）。
+    """
+    contact_result = check_contact_response(message, session)
+    if contact_result:
+        return contact_result
+
+    hard_result = route_by_hard_rules(message)
+    if hard_result:
+        return hard_result
+
+    # 其余全部进入统一主流程（认知图 + 单 LLM + 按需知识库）
+    return RouteResult(INTENT_UNIFIED, PRODUCT_LINE_UNKNOWN, [], confidence="unified")
 
 
 def route_by_rules(message: str) -> RouteResult | None:
@@ -522,35 +560,3 @@ def check_contact_response(message: str, session) -> RouteResult | None:
     return None
 
 
-async def route(message: str, history: list[dict] = None, session=None) -> RouteResult:
-    """
-    主路由函数：上下文感知 → 硬规则护栏 → LLM 主路由 → 本地兜底
-    """
-    # 最高优先级：检查是否是留资回复
-    contact_result = check_contact_response(message, session)
-    if contact_result:
-        return contact_result
-
-    # 高确定性硬规则
-    hard_result = route_by_hard_rules(message)
-    if hard_result:
-        return hard_result
-
-    # LLM 主路由（支持复合意图与回复语气）
-    llm_result = await route_by_llm_structured(message, history)
-    if llm_result:
-        return llm_result
-
-    # 本地规则与语义匹配作为兜底
-    rule_result = route_by_rules(message)
-    if rule_result:
-        return rule_result
-
-    embed_result = route_by_embedding(message)
-    if embed_result:
-        if not _allow_embedding_intent(message, embed_result.intent):
-            return await route_by_llm(message, history)
-        return embed_result
-
-    # 最终兜底
-    return await route_by_llm(message, history)

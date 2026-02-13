@@ -116,6 +116,26 @@ def get_lead_guidance_text(strategy: str, intent: str) -> str:
     return ""
 
 
+def get_lead_guidance_text_by_strength(lead_strength: str) -> str:
+    """
+    统一主流程用：根据 LLM 输出的 lead_strength 返回留资话术。
+    lead_strength 为 "none" | "soft" | "strong"。
+    """
+    if lead_strength == "strong":
+        return (
+            "\n\n---\n"
+            "💡 具体价格会根据配置有所不同，为了给您一份精准的报价方案，"
+            "方便留下您的**姓名、单位和联系电话**吗？我们的销售工程师会尽快与您联系。"
+        )
+    if lead_strength == "soft":
+        return (
+            "\n\n---\n"
+            "💡 如果您需要更详细的技术交流或现场演示，"
+            "欢迎留下联系方式，我帮您对接专属的应用工程师。"
+        )
+    return ""
+
+
 def extract_contact_info(message: str) -> dict:
     """从用户消息中提取联系信息"""
     info = {}
